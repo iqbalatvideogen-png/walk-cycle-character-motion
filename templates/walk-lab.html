@@ -1,0 +1,593 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Walk Lab - procedural stick-figure gaits</title>
+<style>
+  html, body { margin: 0; background: #1b1a17; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { max-width: 100vw; max-height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+/*
+  Walk Lab: a stick figure with 2-bone IK legs and arms, driven by a parameterised
+  gait generator. It cycles through named gait variations and blends between them.
+
+  Scene HTML contract: ?aspect=16:9|9:16, ?capture=1, window.__scene with
+  duration, fps, width, height, renderAt(t), events, texts(t).
+  Extra query options:
+    ?only=<id>          show one variation for the whole duration (e.g. ?only=sneak)
+    ?seconds=<n>        seconds per variation (default 3)
+    ?trail=0            hide the head-path trail
+  Every frame is a pure function of t.
+*/
+(function () {
+  "use strict";
+
+  // ---------- setup ----------
+  const Q = new URLSearchParams(location.search);
+  const ASPECT = Q.get("aspect") === "9:16" ? "9:16" : "16:9";
+  const W = ASPECT === "9:16" ? 1080 : 1920;
+  const H = ASPECT === "9:16" ? 1920 : 1080;
+  const PORTRAIT = ASPECT === "9:16";
+  const FPS = 30;
+  const canvas = document.getElementById("stage");
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext("2d");
+
+  const C = {
+    paper: "#F3EFE6", paperDeep: "#E9E3D6", grid: "#D8D1C2", ink: "#161616",
+    far: "#8E887C", accent: "#E4572E", blue: "#2E86AB", soft: "#6B665C", gold: "#C9A227"
+  };
+  const FONT = 'Inter, "Helvetica Neue", Helvetica, Arial, sans-serif';
+  const MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const smooth = (k) => { k = clamp(k, 0, 1); return k * k * (3 - 2 * k); };
+  const fract = (x) => x - Math.floor(x);
+  const DEG = Math.PI / 180;
+
+  // ---------- rig (units: leg length = 1) ----------
+  const RIG = {
+    thigh: 0.5, shin: 0.5, torso: 0.74, neck: 0.07, headR: 0.17,
+    upperArm: 0.36, foreArm: 0.34, ankleH: 0.055, heelBack: 0.05, toeFwd: 0.17
+  };
+
+  // ---------- gait library ----------
+  // cadence: steps per second. stride: step length in leg lengths. bounce: hip bob (leg lengths).
+  // duty: fraction of the cycle each foot is planted (>0.5 walk, <0.5 run).
+  // lift: swing-foot clearance. lean: torso pitch in degrees (+ = forward).
+  // swing: arm swing in degrees each way. elbow: elbow bend in degrees.
+  // heel/push: heel-strike and push-off foot pitch in degrees. knee: standing hip height factor.
+  // hold: >0 slows the pose near contact (accent), <0 snaps through it.
+  // headTilt: degrees (+ = looking down). hunch: torso curve (+ hunched, - chest out).
+  // hop: skip hop height. kick: heel kick in swing (runs). arms: swing | sneak | behind.
+  // tiptoe: 1 = only toes touch. scale/headScale: body proportions. mood: face.
+  const BASE = {
+    cadence: 1.9, stride: 0.70, bounce: 0.035, duty: 0.62, lift: 0.12, lean: 3,
+    swing: 22, elbow: 18, heel: 18, push: 28, knee: 0.985, hold: 0, headTilt: 0,
+    hunch: 0, hop: 0, kick: 0, sneakArms: 0, behindArms: 0, tiptoe: 0, scale: 1,
+    headScale: 1, mood: 0, bobPeak: -1, headLag: 0.04, armLag: 0.03, sfx: 0.6, scarf: 1
+  };
+  const GAITS = [
+    { id: "natural", name: "Natural walk", note: "contact - down - passing - up, twice per cycle",
+      p: {} },
+    { id: "brisk", name: "Brisk walk", note: "late for a meeting: faster cadence, bent elbows",
+      p: { cadence: 2.25, stride: 0.80, bounce: 0.04, lean: 6, swing: 30, elbow: 75, lift: 0.14, sfx: 0.65 } },
+    { id: "cinematic", name: "Slow cinematic walk", note: "hero walk-in: slow cadence, long hold, small swing",
+      p: { cadence: 1.3, stride: 0.66, bounce: 0.022, lean: 1, swing: 14, elbow: 10, lift: 0.10, hold: 0.25, hunch: -0.3, sfx: 0.5 } },
+    { id: "bouncy", name: "Cartoon bouncy walk", note: "big up on passing, loose arms, exaggerated lift",
+      p: { cadence: 2.0, stride: 0.66, bounce: 0.12, lean: 0, swing: 42, elbow: 35, lift: 0.24, heel: 26, push: 40, mood: 1, sfx: 0.7 } },
+    { id: "strut", name: "Exaggerated strut", note: "lean back, chest out, accent hold on every contact",
+      p: { cadence: 1.8, stride: 0.74, bounce: 0.06, lean: -7, swing: 36, elbow: 28, lift: 0.16, hold: 0.45, hunch: -0.8, headTilt: -8, mood: 1, sfx: 0.75 } },
+    { id: "sneak", name: "Sneaky tiptoe", note: "crouched, on the toes, high knees, hands up",
+      p: { cadence: 1.15, stride: 0.55, bounce: 0.05, duty: 0.66, lean: 20, knee: 0.80, lift: 0.30, sneakArms: 1, tiptoe: 1, heel: 0, push: 10, hold: 0.35, hunch: 0.5, headTilt: -6, mood: 2, sfx: 0.25 } },
+    { id: "trudge", name: "Heavy, tired trudge", note: "slow, heavy down, feet barely clear, head low",
+      p: { cadence: 1.2, stride: 0.56, bounce: 0.06, lean: 12, swing: 8, elbow: 8, lift: 0.055, heel: 8, push: 16, knee: 0.95, hold: 0.3, headTilt: 18, hunch: 0.9, mood: 3, sfx: 0.9 } },
+    { id: "shuffle", name: "Sad shuffle", note: "tiny steps, feet drag, arms hang, head down",
+      p: { cadence: 1.4, stride: 0.30, bounce: 0.012, lean: 8, swing: 4, elbow: 6, lift: 0.022, heel: 3, push: 6, headTilt: 28, hunch: 1.0, mood: 3, sfx: 0.35, scarf: 0.6 } },
+    { id: "skip", name: "Happy skip", note: "step-hop on each foot, arms pump high",
+      p: { cadence: 2.5, stride: 0.72, bounce: 0.16, duty: 0.56, lean: 2, swing: 58, elbow: 50, lift: 0.36, hop: 0.13, heel: 14, push: 36, bobPeak: 0.30, mood: 1, sfx: 0.6 } },
+    { id: "confident", name: "Confident stride", note: "long stride, upright, low bounce, steady arms",
+      p: { cadence: 1.8, stride: 0.86, bounce: 0.03, lean: -2, swing: 28, elbow: 14, lift: 0.13, hunch: -0.5, headTilt: -3, mood: 4, sfx: 0.7 } },
+    { id: "elderly", name: "Elderly walk", note: "short careful steps, forward lean, low clearance",
+      p: { cadence: 1.5, stride: 0.38, bounce: 0.014, lean: 14, swing: 8, elbow: 28, lift: 0.05, heel: 6, push: 10, knee: 0.93, headTilt: -4, hunch: 1.1, sfx: 0.4 } },
+    { id: "childrun", name: "Child run", note: "short legs, big head, flight phase, arms flail",
+      p: { cadence: 3.4, stride: 0.80, bounce: 0.09, duty: 0.40, lean: 8, swing: 50, elbow: 75, lift: 0.34, kick: 0.5, heel: 10, push: 34, knee: 0.96, scale: 0.72, headScale: 1.4, mood: 1, sfx: 0.45 } },
+    { id: "jog", name: "Jog", note: "flight phase, elbows at 90 degrees, steady rhythm",
+      p: { cadence: 2.7, stride: 0.86, bounce: 0.06, duty: 0.42, lean: 7, swing: 34, elbow: 88, lift: 0.30, kick: 0.45, heel: 10, push: 32, knee: 0.96, sfx: 0.55 } },
+    { id: "sprint", name: "Sprint", note: "strong lean, heel to hip, arms drive hard",
+      p: { cadence: 3.6, stride: 1.45, bounce: 0.05, duty: 0.30, lean: 17, swing: 70, elbow: 92, lift: 0.50, kick: 1.0, heel: 4, push: 44, knee: 0.95, headTilt: -4, sfx: 0.75, scarf: 1.4 } },
+    { id: "march", name: "March (period soldier)", note: "crisp 120 steps/min, straight arms, snap into contact",
+      p: { cadence: 2.0, stride: 0.72, bounce: 0.02, lean: 0, swing: 40, elbow: 0, lift: 0.20, hold: -0.35, heel: 20, push: 22, knee: 1.0, hunch: -0.7, headTilt: -2, mood: 4, sfx: 0.9 } },
+    { id: "stop", name: "Settle to idle", note: "stride and lift blend to zero; feet land together",
+      p: { cadence: 1.4, stride: 0.0, bounce: 0.0, lift: 0.0, swing: 0, elbow: 12, lean: 1, heel: 0, push: 0, sfx: 0.0 } }
+  ];
+
+  const ONLY = Q.get("only");
+  const SEG = clamp(parseFloat(Q.get("seconds") || "3") || 3, 1.5, 20);
+  const SHOW_TRAIL = Q.get("trail") !== "0";
+  let ORDER = GAITS;
+  if (ONLY) { const g = GAITS.find(x => x.id === ONLY); if (g) ORDER = [g]; }
+  const BLEND = 0.7;                         // seconds to blend between gaits
+  const DURATION = ONLY ? Math.max(SEG, 6) : ORDER.length * SEG;
+
+  function full(g) { return Object.assign({}, BASE, g.p); }
+  const FULL = ORDER.map(full);
+
+  function paramsAt(t) {
+    if (ORDER.length === 1) return Object.assign({ idx: 0, mix: 0 }, FULL[0]);
+    const i = clamp(Math.floor(t / SEG), 0, ORDER.length - 1);
+    const local = t - i * SEG;
+    const out = Object.assign({}, FULL[i]);
+    if (i > 0 && local < BLEND) {
+      const k = smooth(local / BLEND);
+      const prev = FULL[i - 1];
+      for (const key in out) out[key] = lerp(prev[key], FULL[i][key], k);
+      out.mix = k;
+    } else out.mix = 1;
+    out.idx = i;
+    return out;
+  }
+
+  // ---------- integrate phase and distance (deterministic table) ----------
+  const DT = 1 / 240;
+  const N = Math.ceil(DURATION / DT) + 2;
+  const PHASE = new Float64Array(N), DIST = new Float64Array(N);
+  // distance follows the WARPED phase, so accent holds slow the body exactly as much as the feet
+  // (planted feet stay locked even when spacing is uneven)
+  let prevW = 0;
+  for (let i = 1; i < N; i++) {
+    const p = paramsAt((i - 0.5) * DT);
+    PHASE[i] = PHASE[i - 1] + (p.cadence / 2) * DT;                 // cycles
+    const w = warp(PHASE[i], paramsAt(i * DT).hold);
+    DIST[i] = DIST[i - 1] + 2 * p.stride * p.scale * (w - prevW);  // leg lengths (base scale)
+    prevW = w;
+  }
+  function table(arr, t) {
+    const x = clamp(t / DT, 0, N - 1.001), i = Math.floor(x), k = x - i;
+    return lerp(arr[i], arr[i + 1], k);
+  }
+
+  // footstep events: each foot lands when the cycle phase crosses its offset
+  const EVENTS = [];
+  for (let i = 1; i < N; i++) {
+    for (const off of [0, 0.5]) {
+      const a = Math.floor(PHASE[i - 1] - off), b = Math.floor(PHASE[i] - off);
+      if (b > a) {
+        const t = i * DT, p = paramsAt(t);
+        if (p.sfx > 0.05 && p.stride > 0.05)
+          EVENTS.push({ t: +t.toFixed(3), sfx: p.tiptoe > 0.5 ? "footstep_soft" : "footstep", gain: +p.sfx.toFixed(2) });
+      }
+    }
+  }
+
+  // ---------- gait math ----------
+  // accent remap within each step: hold > 0 lingers near contact
+  function warp(phi, hold) {
+    const s = fract(phi * 2);                  // step phase 0..1
+    const w = s - hold * Math.sin(2 * Math.PI * s) / (2 * Math.PI);
+    return (Math.floor(phi * 2) + w) / 2;
+  }
+
+  function rot(v, a) { const c = Math.cos(a), s = Math.sin(a); return { x: v.x * c - v.y * s, y: v.x * s + v.y * c }; }
+  function add(a, b) { return { x: a.x + b.x, y: a.y + b.y }; }
+
+  // two-bone IK: returns the middle joint; bend = +1 bends counter-clockwise (knees forward)
+  function ik(root, target, l1, l2, bend) {
+    let dx = target.x - root.x, dy = target.y - root.y;
+    let d = Math.hypot(dx, dy);
+    const dmax = (l1 + l2) * 0.9995, dmin = Math.abs(l1 - l2) + 1e-4;
+    const dc = clamp(d, dmin, dmax);
+    if (d < 1e-6) { dx = 0; dy = -1; d = 1; }
+    const ux = dx / d, uy = dy / d;
+    const cosA = clamp((l1 * l1 + dc * dc - l2 * l2) / (2 * l1 * dc), -1, 1);
+    const a = Math.acos(cosA) * bend;
+    const j = rot({ x: ux * l1, y: uy * l1 }, a);
+    const mid = { x: root.x + j.x, y: root.y + j.y };
+    const end = { x: root.x + ux * dc, y: root.y + uy * dc };
+    return { mid, end, stretched: d > dmax };
+  }
+
+  // foot for one leg. u = foot cycle phase (0 = heel strike). Returns ankle, heel, toe (rel. to hip x=0, ground y=0)
+  function foot(u, p) {
+    const S = p.stride, beta = p.duty;
+    const reach = S * beta;                          // foot x at contact, relative to hip
+    const ah = RIG.ankleH, hb = RIG.heelBack, tf = RIG.toeFwd;
+    const flatAnkle = (heelX, pitch, pivot) => {
+      // pivot: "heel" or "toe"; pitch +: toe up, -: heel up
+      if (pivot === "heel") {
+        const heel = { x: heelX, y: 0 };
+        const ank = add(heel, rot({ x: hb, y: ah }, pitch));
+        const toe = add(heel, rot({ x: hb + tf, y: 0 }, pitch));
+        return { ankle: ank, heel, toe };
+      }
+      const toe = { x: heelX + hb + tf, y: 0 };
+      const ank = add(toe, rot({ x: -tf, y: ah }, pitch));
+      const heel = add(toe, rot({ x: -(hb + tf), y: 0 }, pitch));
+      return { ankle: ank, heel, toe };
+    };
+    const tip = p.tiptoe;
+    const stancePose = (us) => {
+      const heelX = reach - 2 * reach * us - hb;     // planted point travels back at body speed
+      const strike = p.heel * DEG * Math.pow(clamp(1 - us / 0.14, 0, 1), 2);
+      const push = p.push * DEG * Math.pow(clamp((us - 0.62) / 0.38, 0, 1), 1.6);
+      let pose;
+      if (strike > push && us < 0.3 && tip < 0.5) pose = flatAnkle(heelX, strike, "heel");
+      else pose = flatAnkle(heelX, -push - tip * 24 * DEG, "toe");
+      // skip: the planted foot leaves the ground for the hop
+      if (p.hop > 0) {
+        const hk = clamp((us - 0.28) / 0.5, 0, 1);
+        const lift = p.hop * Math.sin(Math.PI * hk);
+        pose = { ankle: { x: pose.ankle.x, y: pose.ankle.y + lift }, heel: { x: pose.heel.x, y: pose.heel.y + lift }, toe: { x: pose.toe.x, y: pose.toe.y + lift } };
+      }
+      return pose;
+    };
+    if (u < beta) return Object.assign(stancePose(u / beta), { planted: p.hop > 0 ? (u / beta < 0.3 || u / beta > 0.8) : true });
+    // swing: from end-of-stance pose to start-of-stance pose
+    const us = (u - beta) / (1 - beta);
+    const a = stancePose(1), b = stancePose(0);
+    const kick = p.kick;
+    const ex = smooth(us);
+    const ax = lerp(a.ankle.x, b.ankle.x, ex) - kick * 0.08 * Math.sin(Math.PI * Math.min(1, us * 1.8)) * (1 - us);
+    const peak = 0.5 - 0.15 * kick;
+    const liftK = us < peak ? Math.sin(0.5 * Math.PI * us / peak) : Math.cos(0.5 * Math.PI * (us - peak) / (1 - peak));
+    const ay = lerp(a.ankle.y, b.ankle.y, us) + (p.lift + kick * 0.18) * liftK;
+    const pa = -(p.push + tip * 24) * DEG, pb = tip > 0.5 ? -24 * DEG : p.heel * DEG;
+    const pitch = lerp(pa, pb, smooth(us)) - kick * 0.4 * Math.sin(Math.PI * us);
+    const ank = { x: ax, y: ay };
+    const heel = add(ank, rot({ x: -hb, y: -ah }, pitch));
+    const toe = add(ank, rot({ x: tf, y: -ah }, pitch));
+    return { ankle: ank, heel, toe, planted: false };
+  }
+
+  function pose(t) {
+    const p = paramsAt(t);
+    const phiRaw = table(PHASE, t);
+    const phi = warp(phiRaw, p.hold);
+    // stride fade: with tiny strides, feet return under the hip
+    const L = RIG.thigh + RIG.shin;
+    const feet = [foot(fract(phi), p), foot(fract(phi + 0.5), p)];   // [near(left), far(right)]
+    // hip height: base + bob, then lowered so planted legs never over-stretch
+    const peak = p.bobPeak >= 0 ? p.bobPeak : (p.duty >= 0.5 ? p.duty / 2 : p.duty / 2 + 0.25);
+    const bobAt = (ph) => p.bounce * Math.cos(4 * Math.PI * (ph - peak));
+    let hipY = L * p.knee + RIG.ankleH + bobAt(phi) - p.bounce * 0.3;
+    let lean = p.lean * DEG;
+    const hipX = -Math.sin(lean) * 0.06;                      // pelvis shifts back slightly when leaning
+    for (const f of feet) {
+      if (!f.planted) continue;
+      const dx = f.ankle.x - hipX;
+      const maxY = f.ankle.y + Math.sqrt(Math.max(0, (L * 0.995) ** 2 - dx * dx));
+      hipY = Math.min(hipY, maxY);
+    }
+    // in flight the body follows its arc; keep both swing legs reachable
+    for (const f of feet) {
+      const dx = f.ankle.x - hipX;
+      const maxY = f.ankle.y + Math.sqrt(Math.max(0, (L * 0.999) ** 2 - dx * dx));
+      if (!f.planted) hipY = Math.min(hipY, maxY + 0.0);
+    }
+    const hip = { x: hipX, y: hipY };
+    const legs = feet.map(f => {
+      const s = ik(hip, f.ankle, RIG.thigh, RIG.shin, +1);
+      return { hip, knee: s.mid, ankle: s.end, heel: f.heel, toe: f.toe, planted: f.planted };
+    });
+    // torso with a little counter-pitch on the bob
+    const bobVel = -Math.sin(4 * Math.PI * (phi - peak)) * p.bounce * 4;
+    lean += bobVel * 0.6 * DEG * 10;
+    const torsoDir = { x: Math.sin(lean), y: Math.cos(lean) };
+    const chest = { x: hip.x + torsoDir.x * RIG.torso, y: hip.y + torsoDir.y * RIG.torso };
+    const slump = p.hunch * 0.05;
+    const shoulder = { x: chest.x + torsoDir.x * -0.06 + slump * 0.6, y: chest.y - 0.06 - Math.abs(slump) * 0.3 };
+    // head with overlap: lags the hip bob
+    const lagBob = bobAt(phi - p.headLag) - bobAt(phi);
+    const tilt = (p.headTilt + p.hunch * 6) * DEG + lean * 0.35;
+    const neckDir = { x: Math.sin(tilt + lean * 0.2), y: Math.cos(tilt + lean * 0.2) };
+    const neckTop = { x: chest.x + neckDir.x * RIG.neck, y: chest.y + neckDir.y * RIG.neck + lagBob * 0.6 };
+    const hr = RIG.headR * p.headScale;
+    const headC = { x: neckTop.x + neckDir.x * hr * 0.95, y: neckTop.y + neckDir.y * hr * 0.95 };
+    // arms: opposite to legs, slightly late (overlapping action)
+    const arms = [0, 1].map(side => {
+      const ph = phi + side * 0.5 - p.armLag;
+      const swingA = p.swing * DEG * Math.cos(2 * Math.PI * (ph + 0.5));
+      const elbowA = (p.elbow + Math.max(0, Math.sin(swingA)) * 30) * DEG;
+      const up = rot({ x: 0, y: -RIG.upperArm }, swingA + lean * 0.3);
+      const elbowP = add(shoulder, up);
+      const fore = rot({ x: 0, y: -RIG.foreArm }, swingA + lean * 0.3 + elbowA);
+      let target = add(elbowP, fore);
+      // sneak: both hands raised in front of the chest, small sync bob
+      if (p.sneakArms > 0) {
+        const s = side === 0 ? 1 : 0.55;
+        const sneakT = { x: shoulder.x + 0.20 + 0.06 * s + 0.02 * Math.sin(2 * Math.PI * (ph)), y: shoulder.y - 0.06 + 0.06 * s };
+        target = { x: lerp(target.x, sneakT.x, p.sneakArms), y: lerp(target.y, sneakT.y, p.sneakArms) };
+      }
+      const s = ik(shoulder, target, RIG.upperArm, RIG.foreArm, -1);
+      return { shoulder, elbow: s.mid, hand: s.end };
+    });
+    return { p, phi, phiRaw, legs, hip, chest, shoulder, neckTop, headC, hr, arms, lean, tilt };
+  }
+
+  // ---------- layout ----------
+  const LAYOUT = PORTRAIT
+    ? { U: 340, cx: 540, ground: 1190, titleX: 72, titleY: 250, panelX: 72, panelY: 1320, panelW: 936, stripY: 1590 }
+    : { U: 300, cx: 760, ground: 880, titleX: 110, titleY: 150, panelX: 1290, panelY: 300, panelW: 520, stripY: 960 };
+
+  const TEXTS = [];
+  function text(str, x, y, size, color, weight, font, align) {
+    ctx.font = `${weight || 600} ${size}px ${font || FONT}`;
+    ctx.fillStyle = color; ctx.textAlign = align || "left"; ctx.textBaseline = "alphabetic";
+    ctx.fillText(str, x, y);
+    const w = ctx.measureText(str).width;
+    const x0 = align === "center" ? x - w / 2 : align === "right" ? x - w : x;
+    TEXTS.push({ text: str, x: x0, y: y - size, w, h: size * 1.25 });
+    return w;
+  }
+
+  function drawBackground(dist, s) {
+    const L = LAYOUT;
+    ctx.fillStyle = C.paper; ctx.fillRect(0, 0, W, H);
+    // faint measuring grid in leg lengths
+    const U = L.U;
+    ctx.strokeStyle = C.grid; ctx.lineWidth = 1.5;
+    const off = ((dist * U) % (U * 0.5));
+    for (let x = L.cx - off - U * 6; x < W + U; x += U * 0.5) {
+      ctx.globalAlpha = 0.55;
+      ctx.beginPath(); ctx.moveTo(x, L.ground - U * 2.6); ctx.lineTo(x, L.ground); ctx.stroke();
+    }
+    ctx.globalAlpha = 0.55;
+    for (let k = 0.5; k <= 2.5; k += 0.5) {
+      ctx.beginPath(); ctx.moveTo(0, L.ground - k * U); ctx.lineTo(W, L.ground - k * U); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    // ground band
+    ctx.fillStyle = C.paperDeep; ctx.fillRect(0, L.ground, W, H - L.ground);
+    ctx.strokeStyle = C.ink; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(0, L.ground); ctx.lineTo(W, L.ground); ctx.stroke();
+    // pebbles and ticks (seeded, scroll with the ground = planted feet stay locked)
+    const spacing = U * 0.35;
+    const first = Math.floor((dist * U - L.cx - 200) / spacing);
+    const last = Math.ceil((dist * U + W - L.cx + 200) / spacing);
+    for (let i = first; i <= last; i++) {
+      const r = mulberry32(i * 7919 + 13);
+      const wx = i * spacing + r() * spacing * 0.8;
+      const x = L.cx + wx - dist * U;
+      const y = L.ground + 14 + r() * 40;
+      ctx.fillStyle = C.grid;
+      ctx.beginPath(); ctx.ellipse(x, y, 4 + r() * 9, 2 + r() * 3, 0, 0, Math.PI * 2); ctx.fill();
+      if (i % 4 === 0) { ctx.strokeStyle = C.ink; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x, L.ground); ctx.lineTo(x, L.ground + 12); ctx.stroke(); }
+    }
+  }
+
+  function toScreen(pt, s) {
+    return { x: LAYOUT.cx + pt.x * LAYOUT.U * s, y: LAYOUT.ground - pt.y * LAYOUT.U * s };
+  }
+
+  function strokeChain(pts, color, width) {
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.lineCap = "round"; ctx.lineJoin = "round";
+    ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.stroke();
+  }
+
+  function drawFigure(P, t) {
+    const s = P.p.scale, U = LAYOUT.U * s;
+    const lw = Math.max(7, 0.048 * U);
+    const S = (pt) => toScreen(pt, s);
+    // ground shadow
+    const hs = S(P.hip);
+    ctx.fillStyle = "rgba(22,22,22,0.10)";
+    ctx.beginPath(); ctx.ellipse(hs.x, LAYOUT.ground + 6, 0.42 * U, 0.05 * U, 0, 0, Math.PI * 2); ctx.fill();
+    const limbs = (i, color) => {
+      const g = P.legs[i];
+      strokeChain([S(g.hip), S(g.knee), S(g.ankle)], color, lw);
+      strokeChain([S(g.heel), S(g.toe)], color, lw * 0.95);
+      strokeChain([S(g.ankle), S(g.heel)], color, lw * 0.7);
+    };
+    const arm = (i, color) => {
+      const a = P.arms[i];
+      strokeChain([S(a.shoulder), S(a.elbow), S(a.hand)], color, lw * 0.9);
+      const h = S(a.hand); ctx.fillStyle = color; ctx.beginPath(); ctx.arc(h.x, h.y, lw * 0.75, 0, Math.PI * 2); ctx.fill();
+    };
+    // far side first (lighter = depth)
+    arm(1, C.far); limbs(1, C.far);
+    // scarf: secondary motion, each segment samples the bob a little later
+    if (P.p.scarf > 0) {
+      const base = S(P.neckTop);
+      const speed = P.p.stride * P.p.cadence * P.p.scarf;
+      let prev = { x: base.x - 0.02 * U, y: base.y + 0.02 * U };
+      const pts = [prev];
+      for (let k = 1; k <= 4; k++) {
+        const lagPhi = P.phi - 0.06 * k;
+        const wave = Math.sin(4 * Math.PI * lagPhi) * (0.25 + 0.6 * P.p.bounce * 6);
+        // droop angle below horizontal: slow = hangs, fast = streams back
+        const droop = (75 - Math.min(62, speed * 24)) * DEG + wave * 0.3 * (k / 4) - P.lean * 0.3;
+        const seg = 0.085 * U;
+        prev = { x: prev.x - Math.cos(droop) * seg, y: prev.y + Math.sin(droop) * seg };
+        pts.push(prev);
+      }
+      strokeChain(pts, C.accent, lw * 0.95);
+    }
+    // torso (curved by hunch)
+    const h = S(P.hip), c = S(P.chest), sh = S(P.shoulder);
+    ctx.strokeStyle = C.ink; ctx.lineWidth = lw * 1.05; ctx.lineCap = "round";
+    const mx = (h.x + c.x) / 2 - P.p.hunch * 0.06 * U, my = (h.y + c.y) / 2;
+    ctx.beginPath(); ctx.moveTo(h.x, h.y); ctx.quadraticCurveTo(mx, my, c.x, c.y); ctx.stroke();
+    strokeChain([c, S(P.neckTop)], C.ink, lw);
+    limbs(0, C.ink);
+    // head
+    const hc = S(P.headC), r = P.hr * U;
+    ctx.fillStyle = C.paper; ctx.strokeStyle = C.ink; ctx.lineWidth = lw * 0.95;
+    ctx.beginPath(); ctx.arc(hc.x, hc.y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    drawFace(hc, r, P);
+    arm(0, C.ink);
+    void sh; void t;
+  }
+
+  function drawFace(hc, r, P) {
+    const tilt = P.tilt;
+    const look = { x: Math.cos(tilt * 0.9), y: Math.sin(tilt * 0.9) };   // facing right, tilted down
+    const ex = hc.x + r * 0.45 * look.x, ey = hc.y - r * 0.12 + r * 0.45 * look.y;
+    ctx.fillStyle = C.ink;
+    ctx.beginPath(); ctx.ellipse(ex, ey, r * 0.1, r * 0.15, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = C.ink; ctx.lineWidth = Math.max(3, r * 0.09); ctx.lineCap = "round";
+    const mood = Math.round(P.p.mood);
+    const mx = hc.x + r * 0.5 * look.x, my = hc.y + r * 0.38 + r * 0.4 * look.y;
+    ctx.beginPath();
+    if (mood === 1) ctx.arc(mx - r * 0.05, my - r * 0.18, r * 0.2, 0.15 * Math.PI, 0.75 * Math.PI);         // smile
+    else if (mood === 3) ctx.arc(mx - r * 0.05, my + r * 0.12, r * 0.2, 1.2 * Math.PI, 1.8 * Math.PI);    // frown
+    else if (mood === 2) { ctx.moveTo(mx - r * 0.18, my); ctx.lineTo(mx + r * 0.05, my - r * 0.03); }     // tight
+    else if (mood === 4) { ctx.moveTo(mx - r * 0.2, my - r * 0.02); ctx.lineTo(mx + r * 0.08, my - r * 0.08); } // smirk
+    else { ctx.moveTo(mx - r * 0.18, my); ctx.lineTo(mx + r * 0.06, my); }
+    ctx.stroke();
+    // brow for sneaky / determined
+    if (mood === 2 || mood === 4) {
+      ctx.beginPath(); ctx.moveTo(ex - r * 0.18, ey - r * 0.32); ctx.lineTo(ex + r * 0.16, ey - r * 0.22); ctx.stroke();
+    }
+    if (mood === 3) {
+      ctx.beginPath(); ctx.moveTo(ex - r * 0.16, ey - r * 0.2); ctx.lineTo(ex + r * 0.16, ey - r * 0.3); ctx.stroke();
+    }
+  }
+
+  function drawTrail(t) {
+    // head path over the previous 1.2 s, drawn in world space so arcs are visible
+    const pts = [];
+    const dNow = table(DIST, t);
+    for (let k = 0; k <= 36; k++) {
+      const tt = t - 1.2 + k * (1.2 / 36);
+      if (tt < 0) continue;
+      const P = pose(tt);
+      const d = table(DIST, tt);
+      const hc = toScreen(P.headC, P.p.scale);
+      pts.push({ x: hc.x - (dNow - d) * LAYOUT.U, y: hc.y - P.hr * LAYOUT.U * P.p.scale * 1.25 });
+    }
+    if (pts.length < 2) return;
+    ctx.fillStyle = C.blue;
+    for (let i = 0; i < pts.length; i += 2) {
+      ctx.globalAlpha = 0.15 + 0.75 * (i / pts.length);
+      ctx.beginPath(); ctx.arc(pts[i].x, pts[i].y, 5, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawPanel(P, t) {
+    const L = LAYOUT, p = P.p, g = ORDER[p.idx];
+    const fade = ORDER.length > 1 ? clamp((t - p.idx * SEG) / 0.35, 0, 1) : 1;
+    // title
+    ctx.globalAlpha = fade;
+    const num = String(GAITS.indexOf(g) + 1).padStart(2, "0");
+    text("WALK LAB  /  " + num, L.titleX, L.titleY - (PORTRAIT ? 70 : 62), PORTRAIT ? 30 : 26, C.accent, 800, MONO);
+    text(g.name, L.titleX, L.titleY, PORTRAIT ? 78 : 72, C.ink, 850);
+    text(g.note, L.titleX, L.titleY + (PORTRAIT ? 58 : 50), PORTRAIT ? 34 : 30, C.soft, 500);
+    ctx.globalAlpha = 1;
+    // parameter table
+    const rows = [
+      ["cadence", p.cadence.toFixed(2) + " steps/s"],
+      ["stride", p.stride.toFixed(2) + " leg"],
+      ["bounce", (p.bounce * 100).toFixed(1) + " % leg"],
+      ["lean", Math.round(p.lean) + " deg"],
+      ["arm swing", "+/- " + Math.round(p.swing) + " deg"],
+      ["duty", Math.round(p.duty * 100) + " % " + (p.duty < 0.5 ? "(run)" : "(walk)")],
+      ["@24 fps", (24 / Math.max(p.cadence, 0.01)).toFixed(1) + " fr/step"]
+    ];
+    const size = PORTRAIT ? 32 : 28, gap = PORTRAIT ? 50 : 46;
+    if (PORTRAIT) {
+      // two columns
+      rows.forEach((r, i) => {
+        const col = i < 4 ? 0 : 1, row = i < 4 ? i : i - 4;
+        const x = L.panelX + col * 480, y = L.panelY + row * gap;
+        text(r[0], x, y, size, C.soft, 600, MONO);
+        text(r[1], x + 440, y, size, C.ink, 800, MONO, "right");
+      });
+    } else {
+      ctx.strokeStyle = C.ink; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(L.panelX, L.panelY - 50); ctx.lineTo(L.panelX + L.panelW, L.panelY - 50); ctx.stroke();
+      rows.forEach((r, i) => {
+        const y = L.panelY + i * gap;
+        text(r[0], L.panelX, y, size, C.soft, 600, MONO);
+        text(r[1], L.panelX + L.panelW, y, size, C.ink, 800, MONO, "right");
+      });
+    }
+    drawStrip(P);
+  }
+
+  // key-pose strip: C D P U for each step, with a moving cursor
+  function drawStrip(P) {
+    const L = LAYOUT;
+    const x0 = PORTRAIT ? 72 : L.panelX, w = PORTRAIT ? 936 : L.panelW;
+    const y = PORTRAIT ? L.stripY : L.panelY + 7 * 46 + 70;
+    const labels = ["C", "D", "P", "U", "C", "D", "P", "U"];
+    const pos = [0, 0.06, 0.25, 0.37, 0.5, 0.56, 0.75, 0.87];
+    ctx.strokeStyle = C.ink; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(x0 + w, y); ctx.stroke();
+    pos.forEach((q, i) => {
+      const x = x0 + q * w;
+      ctx.beginPath(); ctx.moveTo(x, y - 12); ctx.lineTo(x, y + 12); ctx.stroke();
+      text(labels[i], x, y + 46, PORTRAIT ? 28 : 24, i < 4 ? C.ink : C.far, 800, MONO, "center");
+    });
+    const cx = x0 + fract(P.phi) * w;
+    ctx.fillStyle = C.accent;
+    ctx.beginPath(); ctx.moveTo(cx, y - 8); ctx.lineTo(cx - 14, y - 34); ctx.lineTo(cx + 14, y - 34); ctx.closePath(); ctx.fill();
+    text("near foot: contact / down / passing / up", x0, y - 52, PORTRAIT ? 26 : 22, C.soft, 600, MONO);
+  }
+
+  // contact flash under planted near-foot heel strike
+  function drawContacts(P) {
+    const s = P.p.scale;
+    P.legs.forEach((g, i) => {
+      if (!g.planted) return;
+      const toe = toScreen(g.toe, s), heel = toScreen(g.heel, s);
+      ctx.strokeStyle = i === 0 ? C.accent : "rgba(228,87,46,0.35)";
+      ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.moveTo(Math.min(toe.x, heel.x) - 6, LAYOUT.ground + 12); ctx.lineTo(Math.max(toe.x, heel.x) + 6, LAYOUT.ground + 12); ctx.stroke();
+    });
+  }
+
+  function renderAt(t) {
+    t = clamp(t, 0, DURATION);
+    TEXTS.length = 0;
+    const P = pose(t);
+    const dist = table(DIST, t);
+    drawBackground(dist, P.p.scale);
+    if (SHOW_TRAIL) drawTrail(t);
+    drawContacts(P);
+    drawFigure(P, t);
+    drawPanel(P, t);
+    // progress ticks
+    if (ORDER.length > 1) {
+      const n = ORDER.length, w = PORTRAIT ? 936 : 1700, x0 = PORTRAIT ? 72 : 110, y = PORTRAIT ? 1690 : 1030;
+      for (let i = 0; i < n; i++) {
+        ctx.fillStyle = i === P.p.idx ? C.accent : (i < P.p.idx ? C.ink : C.grid);
+        ctx.fillRect(x0 + i * (w / n) + 2, y, w / n - 6, 8);
+      }
+    }
+  }
+
+  window.__scene = {
+    duration: DURATION, fps: FPS, width: W, height: H,
+    renderAt, events: EVENTS,
+    texts: (t) => { renderAt(t); return TEXTS.slice(); },
+    gaits: GAITS.map(g => ({ id: g.id, name: g.name, params: full(g) })),
+    pose, dist: (t) => table(DIST, t)
+  };
+  window.__scene.ready = Promise.resolve();
+
+  if (!Q.has("capture")) {
+    const t0 = performance.now();
+    const loop = (now) => { renderAt(((now - t0) / 1000) % DURATION); requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+  } else renderAt(0);
+})();
+</script>
+</body>
+</html>
